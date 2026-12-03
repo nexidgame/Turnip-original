@@ -1,4 +1,4 @@
-# TurnipNex — Mesa Turnip (Adreno 710), No Patch
+# Turnip — Mesa Turnip (Untuk Semua Adreno), No Patch
 
 Build otomatis driver Vulkan **Turnip** dari source Mesa **asli (tanpa patch)** untuk **Adreno 710**,
 memakai GitHub Actions. Mesa di-clone dari upstream, dikompilasi untuk Android ARM64 dengan Android NDK,

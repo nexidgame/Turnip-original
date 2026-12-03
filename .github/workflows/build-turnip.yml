@@ -1,0 +1,188 @@
+name: Build Latest Mesa Turnip Driver (No Patch)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Branch, tag, atau commit hash Mesa (contoh: main, 26.0, mesa-26.0.0)'
+        required: true
+        default: 'main'
+
+permissions:
+  contents: write
+
+env:
+  MESA_REPO: https://gitlab.freedesktop.org/mesa/mesa.git
+  MESA_DIR: mesa
+  NDK_VERSION: r29
+  ANDROID_API: 35
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Tentukan commit Mesa
+        env:
+          MESA_REF: ${{ github.event.inputs.mesa_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          refs=$(git ls-remote "$MESA_REPO" "refs/heads/${MESA_REF}" "refs/tags/${MESA_REF}" "refs/tags/${MESA_REF}^{}")
+          # Tag beranotasi: ambil commit yang ditunjuk (baris ^{}).
+          mesa_commit=$(awk '$2 ~ /\^\{\}$/ {print $1}' <<< "$refs")
+          [ -n "$mesa_commit" ] || mesa_commit=$(awk 'NR == 1 {print $1}' <<< "$refs")
+          if [ -z "$mesa_commit" ]; then
+            if [[ "$MESA_REF" =~ ^[0-9a-f]{40}$ ]]; then
+              mesa_commit="$MESA_REF"
+            else
+              echo "::error::Mesa ref '${MESA_REF}' tidak ditemukan. Pakai branch, tag, atau commit hash 40 karakter."
+              exit 1
+            fi
+          fi
+          echo "Mesa ${MESA_REF}: ${mesa_commit}"
+          echo "MESA_COMMIT=${mesa_commit}" >> "$GITHUB_ENV"
+
+      - name: Install dependensi build Ubuntu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential ninja-build python3-pip python3-mako python3-yaml \
+            glslang-tools bison flex cmake pkg-config zip unzip curl git ccache
+          sudo pip3 install --break-system-packages --upgrade meson
+          meson --version
+
+      - name: Download & ekstrak Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -L -o /tmp/android-ndk.zip https://dl.google.com/android/repository/android-ndk-${{ env.NDK_VERSION }}-linux.zip
+          unzip -q /tmp/android-ndk.zip -d /opt/
+          rm -f /tmp/android-ndk.zip
+          echo "NDK_ROOT=/opt/android-ndk-${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: Ambil source Mesa (commit terkunci, tanpa patch)
+        run: |
+          git init -q "$MESA_DIR"
+          git -C "$MESA_DIR" remote add origin "$MESA_REPO"
+          git -C "$MESA_DIR" fetch -q --depth=1 origin "$MESA_COMMIT"
+          git -C "$MESA_DIR" -c advice.detachedHead=false checkout -q FETCH_HEAD
+
+      - name: Kumpulkan Build Info
+        run: |
+          cd "$MESA_DIR"
+          MESA_VER=$(tr -d '[:space:]' < VERSION)
+          CLEAN_VER="${MESA_VER%%-*}"
+
+          # turnip-v<versi lengkap>[-<tag source version>]-<commit 7 karakter>
+          # 27.0.0-devel -> turnip-v27.0.0-devel-25b1b40, 26.1.2 -> turnip-v26.1.2-25b1b40
+          VER_TAG=""
+          case "$MESA_VER" in *-*) VER_TAG="-${MESA_VER#*-}" ;; esac
+          RELEASE_TITLE="turnip-v${CLEAN_VER}${VER_TAG}-$(git rev-parse --short=7 HEAD)"
+
+          VK_PATCH=$(sed -n 's/^#define VK_HEADER_VERSION \([0-9]\+\).*/\1/p' include/vulkan/vulkan_core.h | head -n1)
+          if [ -n "$VK_PATCH" ]; then VULKAN_VER="1.4.${VK_PATCH}"; else VULKAN_VER="1.4"; fi
+
+          {
+            echo "MESA_VER=$MESA_VER"
+            echo "CLEAN_VER=$CLEAN_VER"
+            echo "RELEASE_TITLE=$RELEASE_TITLE"
+            echo "COMMIT_HASH=$(git rev-parse --short=12 HEAD)"
+            echo "COMMIT_DATE=$(git show -s --format=%cs HEAD)"
+            echo "BUILD_DATE=$(date -u +%Y-%m-%d)"
+            echo "VULKAN_VER=$VULKAN_VER"
+          } >> "$GITHUB_ENV"
+
+      - name: Buat Cross-File Meson Android ARM64 (API ${{ env.ANDROID_API }})
+        run: |
+          cat <<EOF > android-aarch64.txt
+          [binaries]
+          ar = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+          c = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang']
+          cpp = ['ccache', '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${{ env.ANDROID_API }}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+      - name: Konfigurasi & Compile Mesa Turnip (Adreno 710 Perf)
+        run: |
+          cd "$MESA_DIR"
+          meson setup build-android \
+            --cross-file ../android-aarch64.txt \
+            --prefix "$PWD/install-android" \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            -Db_ndebug=true \
+            -Db_lto=false \
+            -Dc_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dcpp_args="-O3 -march=armv8.2-a+crypto+fp16+dotprod -mtune=cortex-a78 -fno-plt -ffast-math -fomit-frame-pointer -fno-semantic-interposition" \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=${{ env.ANDROID_API }} \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dllvm=disabled
+
+          ninja -C build-android install
+
+      - name: Kemas driver ke format ZIP (Adreno Tools)
+        run: |
+          ZIP_FILENAME="${RELEASE_TITLE}.zip"
+          mkdir -p out_zip release
+          cp "$MESA_DIR/install-android/lib/libvulkan_freedreno.so" out_zip/
+          cat <<EOF > out_zip/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "${RELEASE_TITLE}",
+            "description": "Turnip v${CLEAN_VER} (${COMMIT_HASH}) | Vulkan ${VULKAN_VER} | NDK ${NDK_VERSION}",
+            "author": "${{ github.actor }}",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Vulkan ${VULKAN_VER}",
+            "minApi": 30,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          (cd out_zip && zip -r "../release/${ZIP_FILENAME}" libvulkan_freedreno.so meta.json)
+          ls -l release/
+
+      - name: Susun Release Notes
+        run: |
+          {
+            echo "Synced with the latest Mesa \`${{ github.event.inputs.mesa_ref || 'main' }}\` branch (no patch, vanilla source)"
+            echo ""
+            echo "### Build Info"
+            echo "| Component | Detail |"
+            echo "| :--- | :--- |"
+            echo "| **Driver** | \`${RELEASE_TITLE}\` |"
+            echo "| **Source Version** | \`${MESA_VER}\` |"
+            echo "| **Commit** | [\`${COMMIT_HASH}\`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/${MESA_COMMIT}) (${COMMIT_DATE}) |"
+            echo "| **Vulkan** | \`${VULKAN_VER}\` |"
+            echo "| **Android NDK** | \`${NDK_VERSION}\`, \`compiler=android${ANDROID_API}\` |"
+            echo "| **Build date** | ${BUILD_DATE} |"
+            echo ""
+            echo "### Packages"
+            echo "- \`${RELEASE_TITLE}.zip\` — Adreno Tools (Eden / Winlator Mod), Android build"
+          } > release_notes.md
+          cat release_notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Buat GitHub Release otomatis
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TITLE }}
+          name: "${{ env.RELEASE_TITLE }}"
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          files: release/*
+          body_path: ./release_notes.md

@@ -1,6 +1,6 @@
-# Turnip — Mesa Turnip (Untuk Semua Adreno), No Patch
+# Turnip — Mesa Turnip (Untuk Semua Adreno) yang mendukung, No Patch
 
-Build otomatis driver Vulkan **Turnip** dari source Mesa **asli (tanpa patch)** untuk **Adreno 710**,
+Build otomatis driver Vulkan **Turnip** dari source Mesa **asli (tanpa patch)** untuk **Semua Adreno** yang mendukung,
 memakai GitHub Actions. Mesa di-clone dari upstream, dikompilasi untuk Android ARM64 dengan Android NDK,
 lalu dirilis otomatis ke tab **Releases**.
 
@@ -35,5 +35,5 @@ yang mendukung driver format Adreno Tools (Eden, Yuzu, Winlator Mod, dll).
 ## Catatan
 
 - Tidak ada patch dan tidak ada paket `.tzst`; source Mesa dipakai apa adanya.
-- Mesa harus sudah mendukung Adreno 7xx.
+- Mesa harus sudah mendukung Adreno.
 - Build ini eksperimental dan tidak didukung oleh Mesa upstream.
